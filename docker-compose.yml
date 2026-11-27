@@ -1,0 +1,142 @@
+# Воронка лидов: n8n + PostgreSQL + Ollama + Cloudflare Tunnel + CRM Twenty (эпизод 56, пример, не проверен на живом сервере).
+# Блок Twenty повторяет официальный packages/twenty-docker/docker-compose.yml (сверен 2026-11-27); сверьте с актуальной версией.
+# Требования к памяти у Twenty и модели складываются: проверьте их до запуска. Теги образов закрепите после первого успешного запуска.
+name: lead-funnel
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pg_data:/var/lib/postgresql/data          # заявки, настройки и сценарии n8n
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  ollama:
+    image: ollama/ollama:latest                     # локальная модель разбирает заявку на вашем сервере
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama                   # после запуска: docker compose exec ollama ollama pull <модель из OLLAMA_MODEL>
+
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: ${POSTGRES_DB}
+      DB_POSTGRESDB_USER: ${POSTGRES_USER}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}   # задать один раз и не менять
+      N8N_HOST: ${HOST}
+      N8N_PROTOCOL: https
+      WEBHOOK_URL: https://${HOST}/                # по этому адресу приходят Telegram и форма сайта
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"         # сценарий читает $env: список доступа, секрет формы, модель, адрес CRM
+      OWNER_CHAT_IDS: ${OWNER_CHAT_IDS}
+      LEAD_WEBHOOK_SECRET: ${LEAD_WEBHOOK_SECRET}
+      OLLAMA_MODEL: ${OLLAMA_MODEL}
+      TWENTY_BASE_URL: ${TWENTY_BASE_URL}
+      GENERIC_TIMEZONE: ${TZ}
+      TZ: ${TZ}
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+  twenty:
+    image: twentycrm/twenty:${TWENTY_TAG}
+    restart: unless-stopped
+    stop_grace_period: 120s
+    volumes:
+      - twenty_files:/app/packages/twenty-server/.local-storage
+    environment:
+      NODE_PORT: 3000
+      PG_DATABASE_URL: postgres://postgres:${TWENTY_DB_PASSWORD}@twenty-db:5432/default
+      SERVER_URL: ${TWENTY_SERVER_URL}
+      REDIS_URL: redis://twenty-redis:6379
+      STORAGE_TYPE: local
+      ENCRYPTION_KEY: ${TWENTY_ENCRYPTION_KEY}
+    depends_on:
+      twenty-db:
+        condition: service_healthy
+      twenty-redis:
+        condition: service_healthy
+    healthcheck:
+      test: curl --fail http://localhost:3000/healthz
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  twenty-worker:
+    image: twentycrm/twenty:${TWENTY_TAG}
+    restart: unless-stopped
+    command: ["yarn", "worker:prod"]
+    volumes:
+      - twenty_files:/app/packages/twenty-server/.local-storage
+    environment:
+      PG_DATABASE_URL: postgres://postgres:${TWENTY_DB_PASSWORD}@twenty-db:5432/default
+      SERVER_URL: ${TWENTY_SERVER_URL}
+      REDIS_URL: redis://twenty-redis:6379
+      STORAGE_TYPE: local
+      ENCRYPTION_KEY: ${TWENTY_ENCRYPTION_KEY}
+      DISABLE_DB_MIGRATIONS: "true"                 # миграции выполняет сервер
+      DISABLE_CRON_JOBS_REGISTRATION: "true"
+    depends_on:
+      twenty-db:
+        condition: service_healthy
+      twenty:
+        condition: service_healthy
+
+  twenty-db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: default
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${TWENTY_DB_PASSWORD}
+    volumes:
+      - twenty_db:/var/lib/postgresql/data
+    healthcheck:
+      test: pg_isready -U postgres -h localhost -d postgres
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  twenty-redis:
+    image: redis
+    restart: unless-stopped
+    command: ["--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN}                # маршруты в Cloudflare Zero Trust: домен n8n -> http://n8n:5678, домен CRM -> http://twenty:3000
+    depends_on:
+      - n8n
+    # Туннель работает без открытых портов на сервере. Редактор n8n и CRM закройте Cloudflare Access, путь /webhook оставьте доступным.
+    # Условия бесплатного Cloudflare Tunnel проверяйте на сайте Cloudflare.
+
+volumes:
+  pg_data:
+  n8n_data:
+  ollama_data:
+  twenty_db:
+  twenty_files:
